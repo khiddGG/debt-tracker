@@ -10,6 +10,7 @@ export async function saveSettingsAction(_prev: ActionResult | null, formData: F
   const { profile } = await requireOwner();
   const raw = Object.fromEntries(formData.entries());
   // normalize booleans/arrays/numbers
+  const defaultScheduleDayRaw = String(raw.default_schedule_day_of_month || "").trim();
   const payload = {
     recipient_email: String(raw.recipient_email || ""),
     reminders_enabled: raw.reminders_enabled === "on",
@@ -24,6 +25,8 @@ export async function saveSettingsAction(_prev: ActionResult | null, formData: F
     default_allocation_mode: String(raw.default_allocation_mode || "interest_first"),
     theme: String(raw.theme || "light"),
     date_format: String(raw.date_format || "MMM d, yyyy"),
+    default_schedule_type: String(raw.default_schedule_type || "none"),
+    default_schedule_day_of_month: defaultScheduleDayRaw ? Number(defaultScheduleDayRaw) : undefined,
   };
   const parsed = settingsSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "Please correct the settings form.", fieldErrors: parsed.error.flatten().fieldErrors as any };
@@ -42,7 +45,7 @@ export async function saveSettingsAction(_prev: ActionResult | null, formData: F
     send_hour_manila: v.send_hour_manila,
   });
   if (pErr) return { ok: false, error: pErr.message };
-  const { error: sErr } = await admin.from("app_settings").upsert({
+  const settingsPayload: any = {
     owner_id: profile.id,
     default_payment_method: v.default_payment_method,
     default_allocation_mode: v.default_allocation_mode,
@@ -50,7 +53,16 @@ export async function saveSettingsAction(_prev: ActionResult | null, formData: F
     date_format: v.date_format,
     currency: "PHP",
     timezone: "Asia/Manila",
-  });
+    default_schedule_type: v.default_schedule_type,
+    default_schedule_day_of_month: v.default_schedule_type === "monthly" || v.default_schedule_type === "one_time" ? (v.default_schedule_day_of_month ?? null) : null,
+  };
+  let { error: sErr } = await admin.from("app_settings").upsert(settingsPayload);
+  if (sErr && /default_schedule_/.test(sErr.message)) {
+    const legacy = { ...settingsPayload };
+    delete legacy.default_schedule_type;
+    delete legacy.default_schedule_day_of_month;
+    ({ error: sErr } = await admin.from("app_settings").upsert(legacy));
+  }
   if (sErr) return { ok: false, error: sErr.message };
   await admin.from("audit_logs").insert({ owner_id: profile.id, entity_type: "settings", entity_id: profile.id, action: "update", after: v });
   revalidatePath("/settings");

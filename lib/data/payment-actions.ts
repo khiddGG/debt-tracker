@@ -1,10 +1,10 @@
-﻿"use server";
+"use server";
 import { revalidatePath } from "next/cache";
 import { requireOwner } from "@/lib/auth/session";
 import { paymentSchema, voidPaymentSchema } from "@/lib/validation/schemas";
 import { recordPayment } from "@/lib/data/payments";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { recomputeDebt } from "@/lib/data/debts";
+import { manilaDateString, nextMonthlyAnniversary } from "@/lib/dates";
 import type { ActionResult } from "@/types";
 
 export async function recordPaymentAction(_prev: ActionResult | null, formData: FormData): Promise<ActionResult> {
@@ -21,11 +21,8 @@ export async function recordPaymentAction(_prev: ActionResult | null, formData: 
     debtId: v.debt_id,
     amount: Number(v.amount).toFixed(2),
     paymentDate: v.payment_date,
-    method: v.method,
-    referenceNumber: v.reference_number || undefined,
     notes: v.notes || undefined,
-    allocationMode: v.allocation_mode,
-    manual: { principal: v.manual_principal || "0", interest: v.manual_interest || "0", charge: v.manual_charge || "0" },
+    submissionKey: v.submission_key || undefined,
   });
   if (!res.ok) return res;
   revalidatePath("/debts");
@@ -47,11 +44,20 @@ export async function voidPaymentAction(formData: FormData): Promise<ActionResul
     p_reason: parsed.data.reason,
   });
   if (error) return { ok: false, error: error.message };
-  await admin.from("audit_logs").insert({ owner_id: profile.id, entity_type: "payment", entity_id: parsed.data.payment_id, action: "void", after: { reason: parsed.data.reason } });
   const debtId = data as string;
+  const { data: debt } = await admin.from("debts").select("id,borrowed_date,current_balance,status,interest_model,next_due_date").eq("id", debtId).eq("owner_id", profile.id).single();
+  if (debt && (debt as any).interest_model === "upfront_once" && debt.borrowed_date) {
+    const balance = Number(debt.current_balance || 0);
+    const nextDue = balance > 0 ? nextMonthlyAnniversary(String(debt.borrowed_date), manilaDateString()) : null;
+    const dueUpdate: any = { due_date: nextDue, status: balance > 0 ? "active" : "fully_paid" };
+    if ("next_due_date" in (debt as any)) dueUpdate.next_due_date = nextDue;
+    await admin.from("debts").update(dueUpdate).eq("id", debtId).eq("owner_id", profile.id);
+  }
+  await admin.from("audit_logs").insert({ owner_id: profile.id, entity_type: "payment", entity_id: parsed.data.payment_id, action: "void", after: { reason: parsed.data.reason } });
   revalidatePath("/debts");
   revalidatePath(`/debts/${debtId}`);
   revalidatePath("/transactions");
   revalidatePath("/dashboard");
+  revalidatePath("/calendar");
   return { ok: true, data: undefined, message: "Payment voided and balance recalculated." };
 }

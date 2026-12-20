@@ -25,18 +25,30 @@ export function subMoney(a: string | number, b: string | number): string {
 }
 
 export function mulMoney(amount: string | number, factor: string | number): string {
-  // factor may be percent or scalar; use cents * (factor_cents) / 100 for percent-like precision
   const a = toCents(amount);
-  const f = toCents(factor);
-  // (a cents) * (f cents / 100) => a*f/100 cents
-  return fromCents((a * f) / 100n);
+  const f = toScaled(factor, 2);
+  const numerator = a * f;
+  return fromCents((numerator + 50n) / 100n);
 }
 
 export function percentOf(amount: string | number, percent: string | number): string {
   const a = toCents(amount);
-  const p = toCents(percent); // e.g. 5.00% => 500 cents-as-units
-  // a * p / 10000 because p is scaled by 100
-  return fromCents((a * p) / 10000n);
+  const p = toScaled(percent, 4);
+  if (a <= 0n || p <= 0n) return "0.00";
+  const numerator = a * p;
+  const rounded = (numerator + 500000n) / 1000000n;
+  return fromCents(rounded);
+}
+
+function toScaled(value: string | number, digits: number): bigint {
+  const s = typeof value === "number" ? value.toFixed(digits) : String(value).trim();
+  const negative = s.startsWith("-");
+  const clean = s.replace(/[^0-9.]/g, "");
+  const [whole = "0", frac = ""] = clean.split(".");
+  const scale = 10n ** BigInt(digits);
+  const fracScaled = (frac + "0".repeat(digits)).slice(0, digits);
+  const scaled = BigInt(whole || "0") * scale + BigInt(fracScaled || "0");
+  return negative ? -scaled : scaled;
 }
 
 export function cmpMoney(a: string | number, b: string | number): number {

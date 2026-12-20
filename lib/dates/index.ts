@@ -1,5 +1,5 @@
-﻿import { formatInTimeZone, toZonedTime } from "date-fns-tz";
-import { addDays, addMonths, addYears, endOfMonth, format, isAfter, isBefore, isSameDay, parseISO, startOfMonth } from "date-fns";
+import { formatInTimeZone, toZonedTime } from "date-fns-tz";
+import { addDays, addMonths, addYears, endOfMonth, format, isSameDay, parseISO, startOfMonth } from "date-fns";
 import { TIMEZONE } from "@/lib/constants";
 
 export function manilaNow(): Date {
@@ -62,7 +62,7 @@ export function nextScheduleDate(fromDate: string, type: "one_time" | "weekly" |
 }
 
 export function lastDayOfMonth(year: number, month1to12: number): string {
-  const d = new Date(Date.UTC(year, month1to12, 0)); // day 0 of next month
+  const d = new Date(Date.UTC(year, month1to12, 0));
   return format(d, "yyyy-MM-dd");
 }
 
@@ -72,3 +72,33 @@ export function isLastDayOfMonth(dateStr: string): boolean {
 }
 
 export function compareISO(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0; }
+
+function clampDay(year: number, month1: number, day: number) {
+  const max = Number(lastDayOfMonth(year, month1).slice(8, 10));
+  return Math.min(Math.max(day, 1), max);
+}
+
+export function nextMonthlyAnniversary(anchorDate: string, afterDate: string): string {
+  const anchor = parseISO(`${anchorDate}T00:00:00`);
+  const anchorDay = anchor.getDate();
+  let candidate = "";
+  for (let i = 0; i < 600; i++) {
+    const total = (anchor.getFullYear() * 12 + anchor.getMonth()) + 1 + i;
+    const y = Math.floor(total / 12);
+    const m = (total % 12) + 1;
+    const day = clampDay(y, m, anchorDay);
+    candidate = format(new Date(y, m - 1, day), "yyyy-MM-dd");
+    if (candidate > afterDate) return candidate;
+  }
+  return candidate;
+}
+
+export function initialNextDueDate(borrowedDate: string): string {
+  const d = parseISO(`${borrowedDate}T00:00:00`);
+  const anchorDay = d.getDate();
+  const base = addMonths(new Date(d.getFullYear(), d.getMonth(), 1), 1);
+  const y = base.getFullYear();
+  const m = base.getMonth() + 1;
+  const day = clampDay(y, m, anchorDay);
+  return format(new Date(y, m - 1, day), "yyyy-MM-dd");
+}

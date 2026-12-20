@@ -1,8 +1,8 @@
-﻿import "server-only";
+import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { toCents, fromCents } from "@/lib/calculations/money";
 import { manilaDateString } from "@/lib/dates";
-import { toCents, fromCents, cmpMoney, subMoney } from "@/lib/calculations/money";
-import { recomputeDebt, accrueInterestForDebt } from "@/lib/data/debts";
+import { nextAutoDueDate } from "@/lib/calculations/upfront-interest";
 import type { ActionResult } from "@/types";
 
 export type AllocationMode = "interest_first" | "principal_first" | "manual";
@@ -73,7 +73,7 @@ export function computeAllocations(args: {
   const out: { allocation_type: "principal" | "interest" | "charge"; amount: string }[] = [];
   const order: ("principal" | "interest" | "charge")[] = args.mode === "principal_first"
     ? ["principal", "interest", "charge"]
-    : ["interest", "charge", "principal"]; // interest_first default
+    : ["interest", "charge", "principal"];
   const buckets = { principal: p, interest: i, charge: c };
   for (const k of order) {
     if (remaining <= 0n) break;
@@ -89,18 +89,19 @@ export async function recordPayment(args: {
   debtId: string;
   amount: string;
   paymentDate: string;
-  method: string;
+  method?: string;
   referenceNumber?: string;
   notes?: string;
-  allocationMode: AllocationMode;
+  allocationMode?: AllocationMode;
   manual?: { principal?: string; interest?: string; charge?: string };
+  submissionKey?: string;
 }): Promise<ActionResult<{ paymentId: string }>> {
   const admin = createAdminClient();
-  await accrueInterestForDebt(args.debtId, args.ownerId);
   const buckets = await getDebtBalanceBuckets(args.debtId, args.ownerId);
+  const allocationMode = args.allocationMode || "interest_first";
   const { allocations, error } = computeAllocations({
     amount: args.amount,
-    mode: args.allocationMode,
+    mode: allocationMode,
     principalOutstanding: buckets.principalOutstanding,
     interestOutstanding: buckets.interestOutstanding,
     chargesOutstanding: buckets.chargesOutstanding,
@@ -109,21 +110,43 @@ export async function recordPayment(args: {
   if (error) return { ok: false, error };
   if (allocations.length === 0) return { ok: false, error: "No allocation could be generated." };
 
-  const { data, error: rpcErr } = await admin.rpc("apply_payment_atomic", {
+  const rpcArgs: any = {
     p_owner_id: args.ownerId,
     p_debt_id: args.debtId,
     p_amount: Number(args.amount).toFixed(2),
     p_payment_date: args.paymentDate,
-    p_method: args.method,
+    p_method: args.method || "Recorded",
     p_reference_number: args.referenceNumber || "",
     p_notes: args.notes || "",
-    p_allocation_mode: args.allocationMode,
+    p_allocation_mode: allocationMode,
     p_allocations: allocations.map((a: any) => ({ allocation_type: a.allocation_type, amount: a.amount })),
-  });
+  };
+  if (args.submissionKey) rpcArgs.p_submission_key = args.submissionKey;
+
+  let { data, error: rpcErr } = await admin.rpc("apply_payment_atomic", rpcArgs);
+  if (rpcErr && args.submissionKey && /submission_key|does not exist|schema cache/i.test(rpcErr.message)) {
+    delete rpcArgs.p_submission_key;
+    ({ data, error: rpcErr } = await admin.rpc("apply_payment_atomic", rpcArgs));
+  }
   if (rpcErr) return { ok: false, error: rpcErr.message };
+
+  const debt = buckets.debt as any;
+  if (debt?.interest_model === "upfront_once" && "borrowed_date" in debt) {
+    const nextDue = nextAutoDueDate({
+      borrowedDate: debt.borrowed_date,
+      paymentDate: manilaDateString(),
+      currentBalance: buckets.totalOutstanding,
+      paymentAmount: args.amount,
+    });
+    const dueUpdate: any = { due_date: nextDue };
+    if ("next_due_date" in debt) dueUpdate.next_due_date = nextDue;
+    if (nextDue === null) dueUpdate.status = "fully_paid";
+    await admin.from("debts").update(dueUpdate).eq("id", args.debtId).eq("owner_id", args.ownerId);
+  }
+
   await admin.from("audit_logs").insert({
     owner_id: args.ownerId, entity_type: "payment", entity_id: data, action: "create",
-    after: { debtId: args.debtId, amount: args.amount, allocationMode: args.allocationMode, allocations }
+    after: { debtId: args.debtId, amount: args.amount, allocationMode, allocations, notes: args.notes || null, submissionKey: args.submissionKey || null }
   });
   return { ok: true, data: { paymentId: data as string } };
 }

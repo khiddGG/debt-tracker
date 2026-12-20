@@ -1,7 +1,7 @@
 ﻿import Link from "next/link";
 import { requireOwner } from "@/lib/auth/session";
 import { formatPHPServer } from "@/lib/format";
-import { formatDate, manilaDateString } from "@/lib/dates";
+import { daysBetween, formatDate, manilaDateString } from "@/lib/dates";
 import { CashflowChartClient } from "@/components/charts/CashflowChartClient";
 
 function statusClass(status: string) {
@@ -19,14 +19,54 @@ function daysLabel(days: number) {
 export default async function DashboardPage() {
   const { supabase, profile } = await requireOwner();
   const today = manilaDateString();
-  const { data, error } = await supabase.rpc("get_dashboard_summary", {
-    p_owner_id: profile.id,
-    p_today: today,
-  });
+  const [{ data, error }, { data: debtRows }, { data: schedules }] = await Promise.all([
+    supabase.rpc("get_dashboard_summary", { p_owner_id: profile.id, p_today: today }),
+    supabase.from("debts").select("id,name,creditor_name,current_balance,status,due_date,next_due_date").eq("owner_id", profile.id).neq("status", "archived"),
+    supabase.from("payment_schedules").select("debt_id,next_due_date,amount_due").eq("owner_id", profile.id).eq("is_active", true),
+  ]);
 
   const summary = (data || {}) as any;
-  const totals = summary.totals || {};
-  const upcoming = summary.upcoming || [];
+  const totals = { ...(summary.totals || {}) } as any;
+  const scheduledDebtIds = new Set((schedules || []).map((schedule: any) => schedule.debt_id));
+  const generatedUpcoming = (debtRows || [])
+    .filter((debt: any) => !scheduledDebtIds.has(debt.id))
+    .filter((debt: any) => {
+      const dueDate = (debt as any).next_due_date || debt.due_date;
+      return debt.status !== "fully_paid" && Number(debt.current_balance) > 0 && !!dueDate;
+    })
+    .map((debt: any) => {
+      const dueDate = (debt as any).next_due_date || debt.due_date;
+      const daysRemaining = daysBetween(today, dueDate);
+      return {
+        id: debt.id,
+        creditor: debt.creditor_name,
+        debt: debt.name,
+        amountDue: null,
+        balance: debt.current_balance,
+        dueDate,
+        daysRemaining,
+        status: daysRemaining < 0 ? "Overdue" : daysRemaining === 0 ? "Due today" : "Upcoming",
+      };
+    });
+  const obligations = [...(summary.upcoming || []), ...generatedUpcoming.filter((item: any) => item.daysRemaining >= 0)];
+  const upcoming = obligations.sort((a: any, b: any) => a.dueDate.localeCompare(b.dueDate)).slice(0, 10);
+  const allGenerated = [
+    ...(debtRows || []).filter((debt: any) => {
+      const dueDate = (debt as any).next_due_date || debt.due_date;
+      return debt.status !== "fully_paid" && Number(debt.current_balance) > 0 && !!dueDate;
+    }).map((debt: any) => {
+      const dueDate = (debt as any).next_due_date || debt.due_date;
+      return { dueDate, daysRemaining: daysBetween(today, dueDate) };
+    }),
+  ];
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const monthEnd = new Date(`${monthStart}T00:00:00Z`);
+  monthEnd.setUTCMonth(monthEnd.getUTCMonth() + 1);
+  monthEnd.setUTCDate(0);
+  const monthEndStr = monthEnd.toISOString().slice(0, 10);
+  totals.dueThisMonthCount = allGenerated.filter((item: any) => item.dueDate >= monthStart && item.dueDate <= monthEndStr).length;
+  totals.upcomingCount = allGenerated.filter((item: any) => item.daysRemaining >= 0).length;
+  totals.overdueCount = allGenerated.filter((item: any) => item.daysRemaining < 0).length;
   const recentPayments = summary.recentPayments || [];
   const debts = summary.debts || [];
   const cashflow = summary.cashflow || [];
@@ -41,7 +81,7 @@ export default async function DashboardPage() {
           <div>
             <p className="page-kicker">Overview</p>
             <h1>Financial Overview</h1>
-            <p>Your balances, obligations, and cash flow as of {formatDate(today)}.</p>
+              <p>Your balances, obligations, and cash flow as of {formatDate(today)}. Due dates are system-generated monthly reminders unless confirmed otherwise.</p>
           </div>
           <div className="page-actions">
             <Link className="btn btn-primary" href="/transactions">Record Payment</Link>
@@ -99,7 +139,7 @@ export default async function DashboardPage() {
         <div className="card-header">Upcoming Payments</div>
         <div className="card-body p-0">
           {upcoming.length === 0 ? (
-            <div className="empty-state"><div className="empty-state-title">No upcoming scheduled payments</div><p>Add a schedule to a debt to see upcoming deadlines here.</p></div>
+              <div className="empty-state"><div className="empty-state-title">No upcoming payments</div><p>Upcoming monthly due dates appear here automatically while debts remain outstanding.</p></div>
           ) : (
             <div className="table-responsive">
               <table className="table table-hover table-stack mb-0">

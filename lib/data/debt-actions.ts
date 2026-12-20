@@ -1,11 +1,12 @@
-﻿"use server";
+"use server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireOwner } from "@/lib/auth/session";
-import { debtSchema } from "@/lib/validation/schemas";
+import { debtSchema, debtUpdateSchema } from "@/lib/validation/schemas";
 import { manilaDateString } from "@/lib/dates";
-import { recomputeDebt, accrueInterestForDebt } from "@/lib/data/debts";
+import { recomputeDebt } from "@/lib/data/debts";
+import { upfrontInterestAmount, initialTotalOwed, firstDueDate } from "@/lib/calculations/upfront-interest";
 import type { ActionResult } from "@/types";
 
 function fieldErrors(error: any) {
@@ -20,129 +21,97 @@ export async function createDebtAction(_prev: ActionResult | null, formData: For
   if (!parsed.success) return fieldErrors(parsed.error);
   const v = parsed.data;
 
-  // interest validation
-  if (v.interest_type === "percentage" && (!v.rate_percent || Number(v.rate_percent) < 0)) {
-    return { ok: false, error: "Interest rate is required for percentage interest." };
-  }
-  if (v.interest_type === "fixed_amount" && (!v.fixed_amount || Number(v.fixed_amount) < 0)) {
-    return { ok: false, error: "Fixed interest amount is required for fixed amount interest." };
-  }
+  const principal = Number(v.principal_original).toFixed(2);
+  const rate = v.interest_type === "percentage" ? (v.rate_percent || "0") : null;
+  const upfrontInterest = upfrontInterestAmount({
+    principal,
+    interestType: v.interest_type,
+    ratePercent: rate,
+    fixedAmount: v.fixed_amount || null,
+  });
+  const totalOwed = initialTotalOwed(principal, upfrontInterest);
+  const nextDue = firstDueDate(v.borrowed_date);
+  const debtName = (v.name && v.name.trim()) ? v.name.trim() : `${v.creditor_name.trim()} Debt`;
 
   const admin = createAdminClient();
-  const principal = Number(v.principal_original).toFixed(2);
-  const { data: debt, error } = await admin.from("debts").insert({
+  const basePayload: any = {
     owner_id: profile.id,
     category_id: v.category_id || null,
-    name: v.name.trim(),
+    name: debtName,
     creditor_name: v.creditor_name.trim(),
     principal_original: principal,
-    principal_remaining: principal,
-    current_balance: principal,
+    principal_remaining: totalOwed, // legacy column; recompute/logic will keep balance accurate
+    current_balance: totalOwed,
     borrowed_date: v.borrowed_date,
-    due_date: v.due_date || null,
-    status: v.status,
+    due_date: nextDue,
+    next_due_date: nextDue,
+    status: v.status === "fully_paid" ? "fully_paid" : "active",
     notes: v.notes || null,
-  }).select("id").single();
+    interest_model: "upfront_once",
+    interest_rate_percent: v.interest_type === "percentage" ? rate : null,
+    upfront_interest_amount: upfrontInterest,
+  };
+  let { data: debt, error } = await admin.from("debts").insert(basePayload).select("id").single();
+  if (error && /(next_due_date|interest_model|interest_rate_percent|upfront_interest_amount)/.test(error.message)) {
+    const legacy = { ...basePayload };
+    delete legacy.next_due_date; delete legacy.interest_model; delete legacy.interest_rate_percent; delete legacy.upfront_interest_amount;
+    ({ data: debt, error } = await admin.from("debts").insert(legacy).select("id").single());
+  }
   if (error || !debt) return { ok: false, error: error?.message || "Failed to create debt." };
 
-  // interest rule
-  if (v.interest_type !== "none") {
-    const { error: irErr } = await admin.from("interest_rules").insert({
+  // Record upfront interest as a fixed debt charge (one-time) so existing balance logic includes it.
+  if (v.interest_type === "percentage" && Number(upfrontInterest) > 0) {
+    await admin.from("debt_charges").insert({
       debt_id: debt.id,
       owner_id: profile.id,
-      interest_type: v.interest_type,
-      rate_percent: v.interest_type === "percentage" ? v.rate_percent : null,
-      fixed_amount: v.interest_type === "fixed_amount" ? v.fixed_amount : null,
-      frequency: v.frequency,
-      calculation_base: v.calculation_base,
-      calculation_method: v.calculation_method,
-      start_date: v.interest_start_date || v.borrowed_date,
-      is_active: true,
-    });
-    if (irErr) return { ok: false, error: irErr.message };
-  } else {
-    await admin.from("interest_rules").insert({
-      debt_id: debt.id, owner_id: profile.id, interest_type: "none", frequency: v.frequency || "monthly",
-      calculation_base: v.calculation_base || "original_principal", calculation_method: v.calculation_method || "simple",
-      start_date: v.interest_start_date || v.borrowed_date, is_active: true,
+      charge_type: "Upfront Interest",
+      amount: upfrontInterest,
+      charge_date: v.borrowed_date,
+      notes: `One-time upfront interest (${Number(rate)}%)`,
+      is_void: false,
     });
   }
 
-  // schedule
-  if (v.schedule_type) {
-    const nextDue = v.schedule_next_due_date || v.due_date || v.borrowed_date;
-    await admin.from("payment_schedules").insert({
-      debt_id: debt.id,
-      owner_id: profile.id,
-      schedule_type: v.schedule_type,
-      amount_due: v.schedule_amount_due ? Number(v.schedule_amount_due).toFixed(2) : null,
-      next_due_date: nextDue,
-      is_active: true,
-    });
-  }
-
+  // No recurring interest rule/schedule is required for new upfront model.
   await admin.from("audit_logs").insert({
-    owner_id: profile.id, entity_type: "debt", entity_id: debt.id, action: "create", after: { name: v.name, creditor: v.creditor_name, principal }
+    owner_id: profile.id, entity_type: "debt", entity_id: debt.id, action: "create",
+    after: { creditor: v.creditor_name, principal, rate, upfront_interest: upfrontInterest, total_owed: totalOwed, next_due_date: nextDue, model: "upfront_once" }
   });
 
-  await accrueInterestForDebt(debt.id, profile.id);
   await recomputeDebt(debt.id, profile.id);
   revalidatePath("/debts");
   revalidatePath("/dashboard");
+  revalidatePath("/calendar");
   redirect(`/debts/${debt.id}`);
 }
 
 export async function updateDebtAction(debtId: string, _prev: ActionResult | null, formData: FormData): Promise<ActionResult> {
   const { profile } = await requireOwner();
   const raw = Object.fromEntries(formData.entries());
-  const parsed = debtSchema.safeParse(raw);
+  const parsed = debtUpdateSchema.safeParse(raw);
   if (!parsed.success) return fieldErrors(parsed.error);
   const v = parsed.data;
   const admin = createAdminClient();
   const { data: before } = await admin.from("debts").select("*").eq("id", debtId).eq("owner_id", profile.id).single();
   if (!before) return { ok: false, error: "Debt not found." };
 
-  const { error } = await admin.from("debts").update({
+  // Preserve financial history/model; only allow safe metadata edits.
+  const payload: any = {
     category_id: v.category_id || null,
-    name: v.name.trim(),
+    name: before.name,
     creditor_name: v.creditor_name.trim(),
-    borrowed_date: v.borrowed_date,
-    due_date: v.due_date || null,
     status: v.status,
     notes: v.notes || null,
-  }).eq("id", debtId).eq("owner_id", profile.id);
+  };
+  const { error } = await admin.from("debts").update(payload).eq("id", debtId).eq("owner_id", profile.id);
   if (error) return { ok: false, error: error.message };
 
-  // replace active interest rule (keep history by deactivating)
-  await admin.from("interest_rules").update({ is_active: false }).eq("debt_id", debtId).eq("owner_id", profile.id).eq("is_active", true);
-  await admin.from("interest_rules").insert({
-    debt_id: debtId, owner_id: profile.id,
-    interest_type: v.interest_type,
-    rate_percent: v.interest_type === "percentage" ? v.rate_percent : null,
-    fixed_amount: v.interest_type === "fixed_amount" ? v.fixed_amount : null,
-    frequency: v.frequency,
-    calculation_base: v.calculation_base,
-    calculation_method: v.calculation_method,
-    start_date: v.interest_start_date || v.borrowed_date,
-    is_active: true,
-  });
-
-  await admin.from("payment_schedules").update({ is_active: false }).eq("debt_id", debtId).eq("owner_id", profile.id);
-  if (v.schedule_type) {
-    await admin.from("payment_schedules").insert({
-      debt_id: debtId, owner_id: profile.id, schedule_type: v.schedule_type,
-      amount_due: v.schedule_amount_due ? Number(v.schedule_amount_due).toFixed(2) : null,
-      next_due_date: v.schedule_next_due_date || v.due_date || v.borrowed_date,
-      is_active: true,
-    });
-  }
-
-  await admin.from("audit_logs").insert({ owner_id: profile.id, entity_type: "debt", entity_id: debtId, action: "update", before, after: v });
-  await accrueInterestForDebt(debtId, profile.id);
+  await admin.from("audit_logs").insert({ owner_id: profile.id, entity_type: "debt", entity_id: debtId, action: "update", before, after: payload });
   await recomputeDebt(debtId, profile.id);
   revalidatePath("/debts");
   revalidatePath(`/debts/${debtId}`);
   revalidatePath("/dashboard");
+  revalidatePath("/calendar");
   return { ok: true, data: undefined, message: "Debt updated." };
 }
 
@@ -175,4 +144,24 @@ export async function addChargeAction(formData: FormData): Promise<ActionResult>
   revalidatePath(`/debts/${debtId}`);
   revalidatePath("/dashboard");
   return { ok: true, data: undefined, message: "Charge added." };
+}
+
+export async function updateScheduleAction(formData: FormData): Promise<ActionResult> {
+  const { profile } = await requireOwner();
+  const debtId = String(formData.get("debt_id") || "");
+  const nextDueDate = String(formData.get("next_due_date") || "");
+  if (!debtId) return { ok: false, error: "Debt not found." };
+  if (!nextDueDate) return { ok: false, error: "Next due date is required." };
+  const admin = createAdminClient();
+  const { error } = await admin.from("debts").update({ due_date: nextDueDate, next_due_date: nextDueDate }).eq("id", debtId).eq("owner_id", profile.id);
+  if (error) {
+    const legacy = await admin.from("debts").update({ due_date: nextDueDate }).eq("id", debtId).eq("owner_id", profile.id);
+    if (legacy.error) return { ok: false, error: legacy.error.message };
+  }
+  await admin.from("audit_logs").insert({ owner_id: profile.id, entity_type: "debt", entity_id: debtId, action: "update_due_date", after: { next_due_date: nextDueDate } });
+  revalidatePath(`/debts/${debtId}`);
+  revalidatePath("/debts");
+  revalidatePath("/calendar");
+  revalidatePath("/dashboard");
+  return { ok: true, data: undefined, message: "Next due date updated." };
 }

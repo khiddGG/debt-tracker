@@ -29,6 +29,27 @@ export function SettingsForm({ prefs, app }: { prefs: any; app: any }) {
         <div className="col-md-3"><label className="form-label" htmlFor="theme">Theme</label><select className="form-select" id="theme" name="theme" defaultValue={app?.theme || "light"}><option value="light">Light</option><option value="dark">Dark (reserved)</option></select></div>
         <div className="col-md-3"><label className="form-label" htmlFor="date_format">Date Format</label><input className="form-control" id="date_format" name="date_format" defaultValue={app?.date_format || "MMM d, yyyy"} /></div>
 
+        <div className="col-12"><hr className="form-divider" /><div className="section-title">Default Repayment Schedule</div></div>
+        <div className="col-md-4">
+          <label className="form-label" htmlFor="default_schedule_type">Default Schedule</label>
+          <select className="form-select" id="default_schedule_type" name="default_schedule_type" defaultValue={app?.default_schedule_type || "none"}>
+            <option value="none">No automatic schedule</option>
+            <option value="monthly">Monthly</option>
+            <option value="biweekly">Every 2 weeks</option>
+            <option value="weekly">Weekly</option>
+            <option value="one_time">One-time</option>
+          </select>
+          <div className="form-text">Applied to newly created debts only. Existing schedules are not changed.</div>
+        </div>
+        <div className="col-md-4">
+          <label className="form-label" htmlFor="default_schedule_day_of_month">Default Due Day (Monthly/One-time)</label>
+          <input className="form-control" id="default_schedule_day_of_month" name="default_schedule_day_of_month" type="number" min="1" max="31" defaultValue={app?.default_schedule_day_of_month ?? ""} placeholder="Uses borrowing day when blank" />
+          <div className="form-text">For months without this day, the last valid day is used.</div>
+        </div>
+        <div className="col-md-4">
+          <div className="form-text" style={{ marginTop: 30 }}>Automatically derived dates are marked as estimates and can be corrected from debt details.</div>
+        </div>
+
         <div className="col-12"><hr className="form-divider" /><div className="section-title">Notification Events</div></div>
         <div className="col-md-3"><div className="form-check"><input className="form-check-input" type="checkbox" id="reminders_enabled" name="reminders_enabled" defaultChecked={prefs?.reminders_enabled ?? true} /><label className="form-check-label" htmlFor="reminders_enabled">Due date reminders</label></div></div>
         <div className="col-md-3"><div className="form-check"><input className="form-check-input" type="checkbox" id="advisory_14_enabled" name="advisory_14_enabled" defaultChecked={prefs?.advisory_14_enabled ?? true} /><label className="form-check-label" htmlFor="advisory_14_enabled">14th advisory</label></div></div>

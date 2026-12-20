@@ -6,8 +6,8 @@ export default async function CalendarPage() {
   const { supabase, profile } = await requireOwner();
   const today = manilaDateString();
   const [{ data: schedules }, { data: debts }] = await Promise.all([
-    supabase.from("payment_schedules").select("id,debt_id,next_due_date,amount_due,is_active,debts(id,name,creditor_name,current_balance,status,due_date)").eq("owner_id", profile.id).eq("is_active", true),
-    supabase.from("debts").select("id,name,creditor_name,current_balance,status,due_date").eq("owner_id", profile.id).neq("status", "archived"),
+    supabase.from("payment_schedules").select("id,debt_id,next_due_date,amount_due,is_active,debts(id,name,creditor_name,current_balance,status,due_date,next_due_date)").eq("owner_id", profile.id).eq("is_active", true),
+    supabase.from("debts").select("id,name,creditor_name,current_balance,status,due_date,next_due_date").eq("owner_id", profile.id).neq("status", "archived"),
   ]);
 
   const items = (schedules || [])
@@ -33,14 +33,15 @@ export default async function CalendarPage() {
 
   const scheduledDebtIds = new Set((schedules || []).map((schedule: any) => schedule.debt_id));
   for (const debt of (debts || [])) {
-    if (!debt.due_date || scheduledDebtIds.has(debt.id)) continue;
-    const days = daysBetween(today, debt.due_date);
+    const dueDate = (debt as any).next_due_date || debt.due_date;
+    if (!dueDate || scheduledDebtIds.has(debt.id)) continue;
+    const days = daysBetween(today, dueDate);
     const paid = debt.status === "fully_paid" || Number(debt.current_balance) <= 0;
+    if (paid) continue;
     let status = "Upcoming";
-    if (paid) status = "Paid";
-    else if (days < 0) status = "Overdue";
+    if (days < 0) status = "Overdue";
     else if (days === 0) status = "Due today";
-    items.push({ id: debt.id, creditor: debt.creditor_name, debt: debt.name, dueDate: debt.due_date, amountDue: null, balance: debt.current_balance, days, status });
+    items.push({ id: debt.id, creditor: debt.creditor_name, debt: debt.name, dueDate, amountDue: null, balance: debt.current_balance, days, status });
   }
   items.sort((a: any, b: any) => a.dueDate.localeCompare(b.dueDate));
 
@@ -104,7 +105,7 @@ export default async function CalendarPage() {
         <div>
           <p className="page-kicker">Schedule</p>
           <h1>Payment Calendar</h1>
-          <p>Monitor overdue, due, upcoming, and settled obligations.</p>
+          <p>Monitor system-generated monthly due dates, overdue items, and settled obligations.</p>
         </div>
       </div>
 
